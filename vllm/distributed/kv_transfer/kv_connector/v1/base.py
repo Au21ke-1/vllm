@@ -40,6 +40,8 @@ The class provides the following primitives:
 """
 
 import enum
+import math
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
@@ -82,6 +84,31 @@ CopyBlocksOp = Callable[
     ],
     None,
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class KVDelivery:
+    """Scheduler-local confirmation of a required producer handoff.
+
+    Bind poll to this admission and publication version. It must not block:
+    return None while pending, True once readable, or False on failure.
+    The absolute time.monotonic() deadline also bounds missing receipts.
+    """
+
+    deadline: float
+    poll: Callable[[], bool | None]
+
+    def check(self) -> bool | None:
+        if not math.isfinite(self.deadline) or time.monotonic() >= self.deadline:
+            return False
+        try:
+            result = self.poll()
+        except Exception:
+            logger.exception("KV delivery confirmation failed")
+            return False
+        if result is None:
+            return None
+        return result is True and time.monotonic() < self.deadline
 
 
 @dataclass(frozen=True)
@@ -291,6 +318,16 @@ class KVConnectorBase_V1(ABC):
         return False, as a dropped save is just a future cache miss.
         """
         return self._kv_transfer_config.is_kv_producer
+
+    def get_kv_delivery(self, request: "Request") -> KVDelivery | None:
+        """Optionally hold a successful terminal output before request_finished.
+
+        Called once for reliable producers. The scheduler keeps the blocks and
+        polls after update_connector_output, including on empty steps. On abort
+        or failure request_finished must cancel outstanding work and may still
+        delay block release. Never wait for a consumer that needs this response.
+        """
+        return None
 
     @property
     def requires_deferred_block_free(self) -> bool:
@@ -792,8 +829,10 @@ class KVConnectorBase_V1(ABC):
 
         Returns:
             `(num_new_matched_tokens, load_kv_async)` using the same delta
-            convention as `get_num_new_matched_tokens`, so the combined prefix
-            endpoint is `target = num_computed_tokens + num_new_matched_tokens`.
+            convention as `get_num_new_matched_tokens`. The proposal is an
+            upper bound. For the adopted endpoint use the original base plus
+            `num_external_tokens` passed to `update_state_after_alloc`.
+            With `target = num_computed_tokens + num_external_tokens`:
             After `allocate_slots`, each group `g` retains its local prefix
             `[0, min(local_g, target))` and the connector MUST write ONLY
             `[min(local_g, target), target)` (never overwriting shared local

@@ -5,6 +5,7 @@ import itertools
 from array import array
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from math import lcm
 from typing import TYPE_CHECKING, Literal, NamedTuple, overload
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
@@ -664,6 +665,32 @@ class KVCacheManager:
                 strict=True,
             )
         )
+
+    def align_external_prefix_target(
+        self, target_tokens: int, local_tokens_by_group: Sequence[int]
+    ) -> int:
+        """Keep writable external tails, but never split a whole-block local hit."""
+        if target_tokens % self.coordinator.scheduler_block_size == 0:
+            return target_tokens
+
+        # Shortening the target can bring another local hit into scope.
+        # Visit longer hits first and preserve their alignment as we go.
+        whole_block_hits = (
+            (local, mgr.block_size)
+            for local, mgr in zip(
+                local_tokens_by_group,
+                self.coordinator.single_type_managers,
+                strict=True,
+            )
+            if mgr.is_downward_closed and not mgr.supports_fine_grained_hash_lookup
+        )
+        alignment = 1
+        for local, size in sorted(whole_block_hits, reverse=True):
+            if local <= target_tokens:
+                break
+            alignment = lcm(alignment, size)
+            target_tokens -= target_tokens % alignment
+        return target_tokens
 
     def truncate_computed_blocks_for_target(
         self,

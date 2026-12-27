@@ -59,6 +59,10 @@ class HostPublication:
     end_token: int
     block_ids: tuple[int, ...]
     private_tail: tuple[int, int] | None = None
+    # Aligned with block_ids only. A snapshot is local to this admission,
+    # even if a retry reuses the request object and the same cached pages.
+    generations: tuple[int, ...] = ()
+    _admission: object | None = field(default=None, repr=False)
 
 
 @dataclass(slots=True)
@@ -88,6 +92,8 @@ class _HiSparseRequestState:
     num_host_synced_prefix_pages: int = 0
     in_flight_transfers: dict[int, int] = field(default_factory=dict)
     pending_publication: _PendingPublication | None = None
+    owner: Request | None = None
+    publication_admission: object | None = None
     gpu_copies_recorded_up_to: int = 0
     pinned_host_synced_pages: set[int] = field(default_factory=set)
     released_pages: set[int] = field(default_factory=set)
@@ -665,6 +671,7 @@ class HiSparseCoordinator:
                     self._reserved_host_blocks[request_id] = reserved_blocks
                 else:
                     self._reserved_host_blocks.pop(request_id, None)
+                self._get_request_state(request_id).owner = request
             except BaseException:
                 pool.abort_allocation(mapped)
                 raise
@@ -793,7 +800,7 @@ class HiSparseCoordinator:
         The connector supplies an acknowledged, page-aligned cursor and the
         exclusive end confirmed by the worker for this request incarnation.
         The cursor includes any already published imported pages. Re-querying
-        before an acknowledgement is idempotent. This does not pin blocks.
+        before sealing is idempotent. This does not pin blocks.
         """
         host = self.host_manager
         assert host is not None
@@ -805,6 +812,7 @@ class HiSparseCoordinator:
         state = self.request_states.get(rid)
         if (
             state is None
+            or (state.owner is not None and state.owner is not request)
             or rid in self._pending_import_tokens
             or request.status
             in (RequestStatus.FINISHED_ABORTED, RequestStatus.FINISHED_ERROR)
@@ -832,9 +840,67 @@ class HiSparseCoordinator:
             block = blocks[last]
             if not block.is_null and not self.is_read_only(block.block_id):
                 tail = (block.block_id, end % size)
+        ids = tuple(b.block_id for b in pages)
+        pool = self.provider_block_pool
+        if pool is None or not ids:
+            return HostPublication(published_tokens, last * size, ids, tail)
+        if state.publication_admission is None:
+            state.publication_admission = object()
         return HostPublication(
-            published_tokens, last * size, tuple(b.block_id for b in pages), tail
+            published_tokens,
+            last * size,
+            ids,
+            tail,
+            pool.mapping_generations(ids),
+            state.publication_admission,
         )
+
+    def seal_host_publication(
+        self,
+        request: Request,
+        publication: HostPublication,
+        refs: Mapping[int, HostPageRef],
+    ) -> None:
+        """Permanently revoke local writes to this snapshot's full pages.
+
+        Call on the scheduler thread while holding the request's pages, after
+        all writes drain and before advertising these versions. Supply one
+        reference per absolute page index, excluding the private tail. Storage
+        must protect the bytes and enforce worker write protection independently
+        of the local mapping's lifetime. Never unseal on a lost publish reply.
+        """
+        pool = self.provider_block_pool
+        host = self.host_manager
+        if pool is None or host is None:
+            raise ValueError("Sealing requires a host pool provider")
+        first = publication.start_token // host.block_size
+        ids = publication.block_ids
+        pages = range(first, first + len(ids))
+        if (
+            not ids
+            or refs.keys() != set(pages)
+            or any(type(p) is not int for p in refs)
+            or not all(isinstance(ref, HostPageRef) for ref in refs.values())
+        ):
+            raise ValueError("Expected one reference per full host page")
+        current = self.get_host_publication(
+            request,
+            published_tokens=publication.start_token,
+            completed_tokens=publication.end_token,
+        )
+        state = self.request_states.get(request.request_id)
+        if (
+            state is None
+            or state.owner is not request
+            or current._admission is not publication._admission
+            or current.block_ids != ids
+            or current.end_token != publication.end_token
+            or current.generations != publication.generations
+            or any(p in state.in_flight_transfers for p in pages)
+            or any(i in self._retained_cow_copies for i in ids)
+        ):
+            raise ValueError("Stale or unfinished host publication")
+        pool.seal_blocks({i: refs[p] for p, i in zip(pages, ids)})
 
     def publish_when_host_synced(
         self,

@@ -3,6 +3,8 @@
 """Single-worker integration with addressable read grants and real CPU rows."""
 
 import hashlib
+import time
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -15,7 +17,14 @@ from tests.v1.core.test_prefix_caching import (
     make_hisparse_kv_cache_config,
 )
 from vllm.config import CacheConfig, KVTransferConfig, SchedulerConfig
-from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVDelivery
+from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
+    HiSparseConnectorWorkerMetadata,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+    MultiConnector,
+    MultiKVConnectorWorkerMetadata,
+)
 from vllm.platforms import current_platform
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import init_none_hash
@@ -27,6 +36,7 @@ from vllm.v1.hisparse.host_pool_provider import (
     HostPoolReservation,
     HostViewProvider,
 )
+from vllm.v1.outputs import LogprobsLists
 from vllm.v1.request import RequestStatus
 
 from .test_hisparse_per_group_import import _drain_hisparse_transfers
@@ -365,6 +375,170 @@ def test_ten_page_request_only_reserves_four_private_pages(monkeypatch):
     assert not pool.pages and pool.free == set(range(4))
 
 
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_terminal_delivery_drains_after_last_forward(monkeypatch, async_scheduling):
+    scheduler, loader, pool = make_engine(
+        monkeypatch, async_scheduling=async_scheduling
+    )
+    coord = loader.coord
+    req = _make_req("p", list(range(1000)), B, max_tokens=1)
+    req.sampling_params.logprobs = 0
+    scheduler.add_request(req)
+    step = scheduler.schedule()
+    ids = scheduler.kv_cache_manager.get_block_ids("p")[0]
+    counts = dict.fromkeys(coord.pending_transfers, 1)
+    assert len(counts) == 7
+    receipt = {}
+
+    def poll():
+        publication = coord.get_host_publication(
+            req, published_tokens=0, completed_tokens=1000, include_private_tail=True
+        )
+        if publication.private_tail is None:
+            return None
+        assert publication.block_ids == tuple(ids[:7])
+        assert publication.private_tail == (ids[7], 104)
+        receipt["confirmed"] = 1000
+        return True
+
+    monkeypatch.setattr(
+        loader, "get_kv_delivery", lambda r: KVDelivery(time.monotonic() + 60, poll)
+    )
+    monkeypatch.setattr(
+        loader,
+        "request_finished_all_groups",
+        lambda r, blocks: (False, {"do_remote_prefill": True, **receipt}),
+    )
+    result = create_model_runner_output([req], token_id=71)
+    result.logprobs = LogprobsLists(np.array([[71]]), np.array([[-0.7]]), np.array([1]))
+    assert not any(
+        x.outputs for x in scheduler.update_from_output(step, result).values()
+    )
+    assert scheduler.has_unfinished_requests() and scheduler.has_requests()
+    assert scheduler.kv_cache_manager.get_block_ids("p")[0] == ids
+    for enqueued, completed in ((counts, {}), ({}, counts)):
+        step = scheduler.schedule()
+        assert step.total_num_scheduled_tokens == 0
+        assert step.has_pending_kv_transfers
+        meta = MultiKVConnectorWorkerMetadata(
+            (HiSparseConnectorWorkerMetadata(enqueued, completed), None)
+        )
+        out = scheduler.update_from_output(
+            step, create_model_runner_output([], kv_connector_worker_meta=meta)
+        )
+        if not completed:
+            assert not any(x.outputs for x in out.values())
+    client = out[req.client_index]
+    (output,) = client.outputs
+    assert output.kv_transfer_params["confirmed"] == 1000
+    assert output.kv_transfer_params["remote_prefill_cached_tokens"] == 0
+    assert output.new_token_ids == [71]
+    assert client.packed_logprobs.slice_request(0).logprob_token_ids.tolist() == [[71]]
+    assert not scheduler.has_unfinished_requests()
+    assert req.request_id not in scheduler.requests
+    retire(scheduler, coord)
+    assert not pool.pages
+
+
+@pytest.mark.parametrize("mode", ["failure", "timeout", "abort", "exception"])
+def test_delivery_failure_is_request_local(monkeypatch, mode):
+    scheduler, loader, pool = make_engine(monkeypatch)
+    req = _make_req("p", [1, 2], B, max_tokens=1)
+    other = _make_req("other", [3, 4], B, max_tokens=1)
+    calls = []
+
+    def poll():
+        calls.append("poll")
+        if mode == "exception":
+            raise RuntimeError("backend failure")
+        return None if mode == "abort" else False
+
+    gate = KVDelivery(0 if mode == "timeout" else time.monotonic() + 60, poll)
+    monkeypatch.setattr(loader, "get_kv_delivery", lambda r: gate if r is req else None)
+    monkeypatch.setattr(
+        loader,
+        "request_finished_all_groups",
+        lambda r, blocks: (False, {"key": r.request_id}),
+    )
+    scheduler.add_request(req)
+    scheduler.add_request(other)
+    step = scheduler.schedule()
+    out = scheduler.update_from_output(
+        step, create_model_runner_output([req, other], token_id=71)
+    )
+    outputs = {o.request_id: o for o in out[req.client_index].outputs}
+    assert outputs["other"].kv_transfer_params == {"key": "other"}
+    if mode == "abort":
+        assert "p" not in outputs
+        assert scheduler.finish_requests("p", RequestStatus.FINISHED_ABORTED) == [req]
+        out = scheduler.update_from_output(
+            scheduler.schedule(), create_model_runner_output([])
+        )
+        assert not any(x.outputs for x in out.values())
+    else:
+        assert outputs["p"].kv_transfer_params is None
+        assert outputs["p"].new_token_ids == []
+        assert outputs["p"].error.code == "kv_delivery_failed"
+        assert req.status == RequestStatus.FINISHED_ERROR
+    assert len(calls) == int(mode != "timeout")
+    assert not scheduler.requests
+    retire(scheduler, loader.coord)
+    assert not pool.pages
+
+
+def test_delivery_holds_runner_slot_until_finished_id(monkeypatch):
+    scheduler, loader, pool = make_engine(monkeypatch)
+    scheduler.max_num_active_reqs = 1
+    first = _make_req("p", [1, 2], B, max_tokens=1)
+    second = _make_req("q", [3, 4], B, max_tokens=1)
+    ready = iter([None, True])
+    gate = KVDelivery(time.monotonic() + 60, ready.__next__)
+    monkeypatch.setattr(
+        loader, "get_kv_delivery", lambda r: gate if r is first else None
+    )
+    scheduler.add_request(first)
+    scheduler.update_from_output(
+        scheduler.schedule(), create_model_runner_output([first])
+    )
+    assert scheduler.get_request_counts() == (1, 0)
+    scheduler.add_request(second)
+    step = scheduler.schedule()
+    assert not step.num_scheduled_tokens
+    scheduler.update_from_output(step, create_model_runner_output([]))
+    step = scheduler.schedule()
+    assert "p" in step.finished_req_ids and "q" in step.num_scheduled_tokens
+    scheduler.update_from_output(step, create_model_runner_output([second]))
+    retire(scheduler, loader.coord)
+    assert not pool.pages
+
+
+def test_multiconnector_delivery_waits_for_all_required_sources(monkeypatch):
+    scheduler, loader, pool = make_engine(monkeypatch)
+    req = _make_req("multiple", [0, 1], B, max_tokens=1)
+    first, second = scheduler.connector.sub_connectors
+    monkeypatch.setattr(type(first), "requires_kv_delivery", True)
+    deadline = time.monotonic() + 60
+    ready = iter([True])
+    waiting = iter([None, True])
+    monkeypatch.setattr(
+        first, "get_kv_delivery", lambda r: KVDelivery(deadline, ready.__next__)
+    )
+    monkeypatch.setattr(
+        second, "get_kv_delivery", lambda r: KVDelivery(deadline, waiting.__next__)
+    )
+    scheduler.add_request(req)
+    out = scheduler.update_from_output(
+        scheduler.schedule(), create_model_runner_output([req], token_id=71)
+    )
+    assert not any(x.outputs for x in out.values())
+    out = scheduler.update_from_output(
+        scheduler.schedule(), create_model_runner_output([])
+    )
+    assert out[req.client_index].outputs[0].new_token_ids == [71]
+    retire(scheduler, loader.coord)
+    assert not pool.pages
+
+
 def test_publication_waits_for_completed_pages_and_separates_tail(monkeypatch):
     scheduler, loader, pool = make_engine(monkeypatch)
     req = _make_req("p", list(range(1000)), B)
@@ -399,6 +573,122 @@ def test_publication_waits_for_completed_pages_and_separates_tail(monkeypatch):
     assert plan(0, 1000).block_ids == ()
     retire(scheduler, coord)
     assert not pool.pages
+
+
+def test_sealed_pages_rebind_without_overwriting_a_live_reader(monkeypatch):
+    scheduler, src, pool = make_engine(monkeypatch)
+    manager, coord = scheduler.kv_cache_manager, src.coord
+    host = coord.provider_block_pool
+    req = _make_req("p", list(range(3 * B + 1)), B)
+    scheduler.add_request(req)
+    step = scheduler.schedule()
+    ids = manager.get_block_ids("p")[0]
+    rows = np.arange(6 * B, dtype=np.int32).reshape(2, 3 * B)
+    copy_rows(pool, ids, [(0, 3 * B)], rows)
+    _drain_hisparse_transfers(coord)
+    plan = coord.get_host_publication(
+        req,
+        published_tokens=0,
+        completed_tokens=req.num_tokens,
+        include_private_tail=True,
+    )
+    assert plan.private_tail == (ids[3], 1)
+    refs = {p: HostPageRef(bytes([p]), b"v1") for p in range(3)}
+    blocks = [host.blocks[i] for i in plan.block_ids]
+    assert all(b.block_hash is not None for b in blocks)
+    host.touch(blocks)  # A local reader outlives the producer.
+    coord.seal_host_publication(req, plan, refs)
+    assert coord.get_host_copy_ranges("p", 0, req.num_tokens) == ((3 * B, 3 * B + 1),)
+    assert not coord.build_row_mirrors([("p", 0, 3 * B)])
+    with pytest.raises(ValueError, match="unowned"):
+        coord.seal_host_publication(req, plan, refs)
+
+    # Publish aliases, not copies. The external reader keeps these physical
+    # slots after the local mapping is retired and its logical IDs reused.
+    bindings = list(zip(plan.block_ids, plan.generations, strict=True))
+    for page, (i, gen) in enumerate(bindings):
+        assert pool.pages[i][0] == gen
+        ref = refs[page]
+        pool.objects[ref] = pool.page(i)
+        pool.pages[i] = (gen, ref)
+    with pytest.raises(PermissionError):
+        copy_rows(pool, ids, [(0, B)], -rows)
+    scheduler.update_from_output(step, create_model_runner_output([req], use_eos=True))
+    host.flush_releases()
+    assert all(coord.is_read_only(i) for i in plan.block_ids)
+    host.free_blocks(blocks)
+    host.flush_releases()
+    assert all(pair in pool.released for pair in bindings)
+    assert all(b.block_hash is None for b in blocks)
+
+    other = _make_req("next", list(range(1000, 1000 + 3 * B)), B)
+    scheduler.add_request(other)
+    run = scheduler.schedule()
+    recycled = manager.get_block_ids("next")[0]
+    assert set(recycled) == set(plan.block_ids)
+    assert all(pool.pages[i][0] != gen for i, gen in bindings)
+    pool.release_blocks(bindings, deadline=0)  # Delayed release of the old mapping.
+    copy_rows(pool, recycled, [(0, 3 * B)], -rows)
+    np.testing.assert_array_equal(
+        np.concatenate([pool.objects[r] for r in refs.values()], axis=1), rows
+    )
+    _drain_hisparse_transfers(coord)
+    scheduler.update_from_output(run, create_model_runner_output([other], use_eos=True))
+    retire(scheduler, coord)
+    assert not pool.pages
+
+
+def test_seal_rejects_stale_or_incomplete_publications_atomically(monkeypatch):
+    scheduler, src, _ = make_engine(monkeypatch)
+    manager, coord = scheduler.kv_cache_manager, src.coord
+    req = _make_req("retry", list(range(3 * B + 1)), B)
+    assert _allocate_scheduled(manager, req, req.num_tokens)
+    req.num_computed_tokens = req.num_tokens
+
+    def plan():
+        return coord.get_host_publication(
+            req, published_tokens=B, completed_tokens=req.num_tokens
+        )
+
+    refs = {p: HostPageRef(bytes([p]), b"v1") for p in (1, 2)}
+    with pytest.raises(ValueError):
+        coord.seal_host_publication(req, plan(), refs)
+    _publish_hisparse_pages(manager)
+    old = plan()
+    impostor = _make_req("retry", list(range(req.num_tokens)), B)
+    impostor.num_computed_tokens = req.num_tokens
+    with pytest.raises(ValueError):
+        coord.seal_host_publication(impostor, old, refs)
+    with pytest.raises(ValueError):
+        coord.seal_host_publication(req, old, {**refs, 3: refs[2]})
+    with pytest.raises(ValueError):
+        coord.seal_host_publication(
+            req, replace(old, block_ids=old.block_ids[::-1]), refs
+        )
+    with pytest.raises(ValueError):
+        coord.seal_host_publication(
+            req, replace(old, generations=(old.generations[0], -1)), refs
+        )
+    assert not any(coord.is_read_only(i) for i in old.block_ids)
+    # A resumed request can hit exactly the same mappings, even with the
+    # same generations. Its previous publication is no longer authorized.
+    manager.free(req)
+    req.num_computed_tokens = 0
+    hits, n, _ = manager.get_computed_blocks(req)
+    assert n == 3 * B
+    assert _allocate_scheduled(
+        manager, req, 1, num_new_computed_tokens=n, new_computed_blocks=hits
+    )
+    req.num_computed_tokens = req.num_tokens
+    current = plan()
+    assert current.block_ids == old.block_ids
+    assert current.generations == old.generations
+    with pytest.raises(ValueError, match="Stale"):
+        coord.seal_host_publication(req, old, refs)
+    coord.seal_host_publication(req, current, refs)
+    assert all(coord.is_read_only(i) for i in current.block_ids)
+    manager.free(req)
+    retire(scheduler, coord)
 
 
 @pytest.mark.parametrize("cause", ["version", "capacity", "retry"])
@@ -561,4 +851,61 @@ def test_aligned_full_prompt_excludes_replayed_page_and_keeps_old_release_safe(
         run, create_model_runner_output([next_req], use_eos=True)
     )
     retire(scheduler, coord)
+    assert not pool.pages
+
+
+@pytest.mark.parametrize(
+    "target,limit,end",
+    [
+        (768, 232, 768),
+        (800, 232, 768),
+        (800, 200, None),  # Fits only before clipping the partial Host page.
+        (800, 1, None),
+        (896, 104, 896),
+        (999, 1, 999),
+    ],
+)
+def test_admission_and_copy_use_the_adopted_group_target(
+    monkeypatch, target, limit, end
+):
+    scheduler, src, pool = make_engine(monkeypatch)
+    manager = scheduler.kv_cache_manager
+    tokens = list(range(1000))
+    rows = np.arange(2000, dtype=np.int32).reshape(2, 1000)
+    warm = _make_req("warm", tokens[:896], B)
+    assert _allocate_scheduled(manager, warm, 896) is not None
+    host, idx, _, _ = manager.get_block_ids("warm")
+    copy_rows(pool, host, [(0, 896)], rows)
+    _publish_hisparse_pages(manager)
+    manager.free(warm)
+    manager.block_pool.evict_blocks({idx[3]})
+
+    req = _make_req("d", tokens, B)
+    src.coverage["d"] = ([(896, 999)], [(384, target)])
+    src.limit = limit
+    scheduler.add_request(req)
+    load = scheduler.schedule()
+    assert src.per_group_calls == [("d", 384, (896, 384, 0, 0))]
+    if end is None:
+        assert not src.alloc_calls and not any(manager.get_block_ids("d"))
+        outputs = scheduler.update_from_output(load, create_model_runner_output([]))
+        assert outputs[0].outputs[0].error.code == "kv_recompute_limit_exceeded"
+    else:
+        assert req.num_computed_tokens == end
+        assert src.indexer_ranges["d"] == (384, end)
+        assert src.copy_ranges["d"] == (((896, end),) if end > 896 else ())
+        ids = manager.get_block_ids("d")[0]
+        copy_rows(pool, ids, src.copy_ranges["d"], rows)
+        positions = [0, 383, 384, end - 1]
+        np.testing.assert_array_equal(pool.gather(ids, positions), rows[:, positions])
+        scheduler.update_from_output(
+            load, create_model_runner_output([], finished_recving={"d"})
+        )
+        run = scheduler.schedule()
+        assert run.num_scheduled_tokens["d"] == 1000 - end
+        _drain_hisparse_transfers(src.coord)
+        scheduler.update_from_output(
+            run, create_model_runner_output([req], use_eos=True)
+        )
+    retire(scheduler, src.coord)
     assert not pool.pages

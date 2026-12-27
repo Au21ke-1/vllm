@@ -283,6 +283,23 @@ class ProviderHostBlockPool(SharedEventQueueBlockPool):
     def is_read_only(self, block_id: int) -> bool:
         return block_id in self._views
 
+    def mapping_generations(self, block_ids: Sequence[int]) -> tuple[int, ...]:
+        """Snapshot the active provider mappings held by a publication."""
+        if self._session_failed or self._closed:
+            raise RuntimeError("Host pool provider session requires recovery")
+        return tuple(self._block_generations[i] for i in block_ids)
+
+    def seal_blocks(self, views: Mapping[int, HostPageRef]) -> None:
+        """Retire locally published versions like borrowed read-only mappings."""
+        if any(
+            i not in self._block_generations
+            or not self.blocks[i].ref_cnt
+            or self.is_read_only(i)
+            for i in views
+        ):
+            raise ValueError("Cannot seal an unowned host page")
+        self._views.update(views)
+
     def check_import(
         self,
         blocks: Sequence[KVCacheBlock],
@@ -464,7 +481,7 @@ class ProviderHostBlockPool(SharedEventQueueBlockPool):
         i = block.block_id
         if block.is_null or block.ref_cnt or i not in self._block_generations:
             return
-        # A borrowed mapping must never become an idle writable victim.
+        # A borrowed or sealed mapping must never become an idle writable victim.
         # A future hit must obtain fresh protection from the source.
         if self._views.pop(i, None) is not None and block.block_hash is not None:
             super().evict_blocks({i})

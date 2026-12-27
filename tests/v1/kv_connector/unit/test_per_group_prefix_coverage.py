@@ -1113,6 +1113,7 @@ def test_target_shorter_than_longer_local_group_truncates_and_allows_subblock(
     probe = _make_req("subblock_target", tokens, B)
     blocks, _, by_group, _ = manager.get_computed_blocks_per_group(probe)
     assert by_group[0] == 0 and by_group[1] >= 5 * B
+    assert manager.align_external_prefix_target(20, by_group) == 20
     trunc, eff = manager.truncate_computed_blocks_for_target(
         blocks, 20, by_group, block_hashes=probe.block_hashes
     )

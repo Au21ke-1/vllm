@@ -2587,10 +2587,10 @@ class VllmConfig:
             and not self.kv_transfer_config.has_connector("MooncakeStoreConnector")
         ):
             logger.warning(
-                "HiSparse is running with prefix caching but nothing offloads "
-                "its indexer cache. A prefix hit needs the indexer cache too, "
-                "and it is evicted from the GPU long before the host pool "
-                "fills. Add an OffloadingConnector, or set "
+                "HiSparse prefix hits require indexer data. If nothing offloads "
+                "its indexer cache, eviction from device memory can limit prefix "
+                "reuse even when host KV is available. In that case, add an "
+                "OffloadingConnector, or set "
                 "hisparse_config.auto_total_host_mem_gib instead of configuring "
                 "HiSparseConnector in --kv-transfer-config."
             )

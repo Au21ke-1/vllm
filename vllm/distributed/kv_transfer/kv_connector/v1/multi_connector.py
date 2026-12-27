@@ -25,6 +25,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     KVConnectorTransferResults,
     KVConnectorWorkerMetadata,
+    KVDelivery,
     KVLoadRange,
     SupportsHMA,
     resolve_kv_load_failure_policy,
@@ -356,6 +357,27 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     @property
     def requires_kv_delivery(self) -> bool:
         return any(c.requires_kv_delivery for c in self._connectors)
+
+    def get_kv_delivery(self, request: "Request") -> KVDelivery | None:
+        pending = [
+            delivery
+            for c in self._connectors
+            if c.requires_kv_delivery
+            and (delivery := c.get_kv_delivery(request)) is not None
+        ]
+        if len(pending) <= 1:
+            return pending[0] if pending else None
+
+        def poll() -> bool | None:
+            for index in reversed(range(len(pending))):
+                ready = pending[index].check()
+                if ready is False:
+                    return False
+                if ready:
+                    pending.pop(index)
+            return None if pending else True
+
+        return KVDelivery(max(d.deadline for d in pending), poll)
 
     @property
     def requires_deferred_block_free(self) -> bool:

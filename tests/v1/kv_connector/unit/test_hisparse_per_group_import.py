@@ -313,6 +313,52 @@ def test_hisparse_host_longer_indexer_completed_and_reservation_enforced(async_l
     _drain_and_assert_empty(scheduler)
 
 
+@pytest.mark.parametrize(
+    "pages,async_load", [(3, True), (6, True), (6, False), (7, True)]
+)
+def test_hisparse_partial_target_respects_longer_local_host(pages, async_load):
+    """Only an external tail beyond the local Host hit can be written."""
+    B = HISPARSE_BLOCK_SIZE
+    scheduler = _make_hisparse_scheduler()
+    manager = scheduler.kv_cache_manager
+    tokens = list(range(8 * B))
+    host_ids, idx_ids = _prime_hisparse_prefix(scheduler, tokens)
+    manager.block_pool.evict_blocks({idx_ids[3]})
+    host_pool = _host_manager(manager).block_pool
+    shared = [host_pool.blocks[bid] for bid in host_ids[:7]]
+    host_pool.touch(shared)
+    target = pages * B + B // 4
+    end = target if pages == 7 else pages * B
+    req = _make_req("partial_target", tokens, B)
+    scheduler.connector = _make_hisparse_mc(
+        scheduler, {req.request_id: (target, async_load)}
+    )
+    loader = scheduler.connector.sub_connectors[1]
+    scheduler.add_request(req)
+
+    step = scheduler.schedule()
+    assert loader.per_group_calls == [(req.request_id, 3 * B, (7 * B, 3 * B, 0, 0))]
+    assert loader.alloc_calls[0][2] == end - 3 * B
+    host, indexer, _, _ = manager.get_block_ids(req.request_id)
+    assert host[:pages] == host_ids[:pages]
+    assert indexer[:3] == idx_ids[:3]
+    if async_load and end > 3 * B:
+        assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert req.num_computed_tokens == end
+        scheduler.update_from_output(
+            step, create_model_runner_output([], finished_recving={req.request_id})
+        )
+        step = scheduler.schedule()
+    assert step.num_scheduled_tokens[req.request_id] == len(tokens) - end
+    written = manager.get_block_ids(req.request_id)[0][pages:]
+    assert set(written).isdisjoint(host_ids[pages:7])
+    _drain_hisparse_transfers(get_hisparse_coordinator(manager))
+    scheduler.update_from_output(step, create_model_runner_output([req], use_eos=True))
+    assert all(block.ref_cnt == 1 for block in shared)
+    host_pool.free_blocks(shared)
+    _drain_and_assert_empty(scheduler)
+
+
 @pytest.mark.parametrize("async_load", [True, False])
 def test_hisparse_partial_host_local_plus_partial_host_external(async_load):
     """Host=[0,3*B) local, Indexer=0 local; external fills Host=[3*B,7*B) and

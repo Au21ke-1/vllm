@@ -230,6 +230,23 @@ borrowed page instead of recycling its mapping as writable capacity.
 
 #### Publishing accepted rows
 
+For reliable producers, override `get_kv_delivery(request)` only when a
+successful response requires confirmed storage. Return a scheduler-local
+`KVDelivery(deadline=time.monotonic() + timeout_s, poll=...)`. The default
+`None` keeps normal completion. Capture the request instance, operation and
+version. Use the existing worker metadata to verify the accepted endpoint,
+all layers, indexer data and scales. A scheduled save is insufficient.
+
+The scheduler holds the terminal output and blocks, calls
+`update_connector_output` in the usual order, then polls even on empty
+steps. Return `None` to wait, `True` once the exact version is protected and
+readable, or `False` to fail this request. The poll must be nonblocking.
+Each required child of a multi-connector must confirm. Return the handoff
+parameters in the existing finish callback. Never wait here for a receiver
+that needs those parameters to start. On cancellation, timeout or failure,
+cancel pending work in the finish callback, delaying release if necessary.
+Only report `finished_sending` for delayed releases after that callback.
+
 Once the worker confirms all layers, including delayed draft writes, the
 storage connector can query `get_host_publication(request, published_tokens=...,
 completed_tokens=...)`. Supply a page-aligned cursor covering already published
@@ -237,6 +254,16 @@ or imported pages, and the confirmed exclusive token end for the same attempt.
 The snapshot contains the newly completed full pages. Keep their references
 while saving and advance the cursor only on a successful storage acknowledgement.
 The caller owns the cursor, the storage versions and any handoff timeout.
+
+To publish provider pages in place, pin the exact versions and drain writers.
+On the scheduler thread call `seal_host_publication(request, snapshot, refs)`
+with one `HostPageRef` per absolute full-page index. The snapshot carries
+mapping generations and a local admission identity. Do not serialize it or
+include the private tail in `refs`. Sealing checks the entire snapshot before
+retiring its writable mappings. Install worker write protection before
+advertising the objects. Storage must preserve their lifetime independently.
+Retry a lost storage acknowledgement using the same immutable versions.
+If the backend cannot enforce this, publish independent protected copies.
 
 For a designated P/D receiver, `include_private_tail=True` also returns a
 separate (logical ID, valid row count) for the final partial prompt page.

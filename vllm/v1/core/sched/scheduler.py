@@ -35,6 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
+    KVDelivery,
     resolve_kv_load_failure_policy,
     resolve_max_recompute_tokens,
 )
@@ -93,11 +94,17 @@ from vllm.v1.metrics.stats import (
     KV_FETCH_IN_PROGRESS,
     KV_FETCH_STAGES,
     KV_FETCH_WAITING_TO_START,
+    PrefillStats,
     PrefixCacheStats,
     RequestSpecDecodeMetrics,
     SchedulerStats,
 )
-from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
+from vllm.v1.outputs import (
+    DraftTokenIds,
+    KVConnectorOutput,
+    LogprobsLists,
+    ModelRunnerOutput,
+)
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.token_buffer import extend_from_slice
@@ -117,6 +124,13 @@ class _KVLoad:
     # Physical block allocation generations snapshotted when blocks detach
     # before the load's output arrives, so reallocated blocks are skipped.
     detached_gens: tuple[list[int], ...] | None = None
+
+
+@dataclass(slots=True)
+class _PendingDelivery:
+    delivery: KVDelivery
+    output: EngineCoreOutput
+    logprobs: LogprobsLists | None
 
 
 class Scheduler(SchedulerInterface):
@@ -208,6 +222,7 @@ class Scheduler(SchedulerInterface):
         # Whether a preempted request's in-flight output must be dropped; see
         # KVConnectorBase_V1.requires_kv_delivery.
         self.requires_kv_delivery = False
+        self._pending_deliveries: dict[str, _PendingDelivery] = {}
         kv_transfer_config = self.vllm_config.kv_transfer_config
         if kv_transfer_config is not None:
             assert not self.is_encoder_decoder, (
@@ -858,6 +873,7 @@ class Scheduler(SchedulerInterface):
             ext_tokens -= ext_tokens % self.block_size
             load_kv_async = load_kv_async and ext_tokens > 0
 
+        use_per_group_hits = False
         if partial_tail and ext_tokens <= partial_tail:
             # Remote does not exceed the full local hit: keep the local
             # sub-block tail and load nothing external.
@@ -875,6 +891,17 @@ class Scheduler(SchedulerInterface):
                     request, block_aligned_local, ext_tokens
                 )
                 load_kv_async &= ext_tokens > 0
+            if (
+                aligned_local_by_group is not None
+                and ext_tokens > partial_tail
+                and self.connector.uses_per_group_local_hits(request)
+            ):
+                target = kv_mgr.align_external_prefix_target(
+                    block_aligned_local + ext_tokens, aligned_local_by_group
+                )
+                ext_tokens = target - block_aligned_local
+                load_kv_async &= ext_tokens > 0
+                use_per_group_hits = ext_tokens > partial_tail
             if partial_tail and ext_tokens <= partial_tail:
                 num_external_computed_tokens = 0
                 load_kv_async = False
@@ -911,10 +938,7 @@ class Scheduler(SchedulerInterface):
                 request.shared_prefix_boundary,
             ) = kv_mgr.get_computed_blocks(request, max_cache_hit_length)
 
-        if local_computed_tokens_by_group is not None and (
-            num_external_computed_tokens == 0
-            or not self.connector.uses_per_group_local_hits(request)
-        ):
+        if local_computed_tokens_by_group is not None and not use_per_group_hits:
             new_computed_blocks, _ = kv_mgr.truncate_computed_blocks_for_target(
                 new_computed_blocks,
                 num_new_local_computed_tokens,
@@ -1376,9 +1400,13 @@ class Scheduler(SchedulerInterface):
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
             while True:
-                # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
-                # in `running` but still hold a model-runner request slot.
-                num_running = len(self.running) + self.num_waiting_for_streaming_input
+                # Streaming sessions and pending handoffs still hold a runner
+                # slot until the worker receives their finished request IDs.
+                num_running = (
+                    len(self.running)
+                    + self.num_waiting_for_streaming_input
+                    + len(self._pending_deliveries)
+                )
                 loads_only = (
                     num_running >= self.max_num_active_reqs or token_budget <= 0
                 )
@@ -2180,7 +2208,9 @@ class Scheduler(SchedulerInterface):
             ),
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
             has_sync_kv_loads=sync_loads is not None,
-            has_pending_kv_transfers=bool(self._kv_transfer_req_ids),
+            has_pending_kv_transfers=bool(
+                self._kv_transfer_req_ids or self._pending_deliveries
+            ),
             kv_cache_block_copies=pending_kv_cache_block_copies,
             mamba_prefill_checkpoints=pending_mamba_prefill_checkpoints,
             kv_connector_block_state=kv_connector_block_state,
@@ -3160,27 +3190,26 @@ class Scheduler(SchedulerInterface):
                 num_logprob_positions = len(new_token_ids)
 
             finish_reason = None
+            delivery = None
             if stopped:
                 # Capture finish_reason BEFORE _handle_stopped_request, which may
                 # reset the status to WAITING for streaming requests that continue.
                 finish_reason = request.get_finished_reason()
                 finished = self._handle_stopped_request(request)
-                if finished:
-                    kv_transfer_params, ec_transfer_params = self._free_request(request)
-                    aux_objects = request.aux_objects
-                    if (
-                        prefill_stats is not None
-                        and kv_transfer_params is not None
-                        and kv_transfer_params.get("do_remote_prefill")
-                    ):
-                        # P-side cache hits, so D can report them in
-                        # prompt_tokens_details instead of its own (~100%)
-                        # hit rate from the KV transfer.
-                        kv_transfer_params["remote_prefill_cached_tokens"] = (
-                            prefill_stats.num_cached_tokens
-                        )
-                else:
+                if (
+                    finished
+                    and self.connector is not None
+                    and self.requires_kv_delivery
+                    and request.status != RequestStatus.FINISHED_ERROR
+                ):
+                    delivery = self.connector.get_kv_delivery(request)
+                if not finished:
                     continuing_reqs.append(request)
+                elif delivery is None:
+                    kv_transfer_params, ec_transfer_params = (
+                        self._finish_completed_request(request, prefill_stats)
+                    )
+                    aux_objects = request.aux_objects
 
                 if status_before_stop == RequestStatus.RUNNING:
                     stopped_running_reqs.add(request)
@@ -3202,7 +3231,7 @@ class Scheduler(SchedulerInterface):
             prompt_token_id_logprobs = prompt_token_id_logprobs_dict.get(req_id)
             if should_emit_output:
                 client_outputs = outputs[request.client_index]
-                if num_logprob_positions is not None:
+                if num_logprob_positions is not None and delivery is None:
                     logprob_rows[request.client_index].append(
                         (len(client_outputs), req_index, num_logprob_positions)
                     )
@@ -3233,6 +3262,19 @@ class Scheduler(SchedulerInterface):
                         aux_objects=aux_objects,
                     )
                 )
+                if delivery is not None:
+                    # Keep just this request's rows, never the batch's row indices.
+                    saved = None
+                    if num_logprob_positions is not None:
+                        assert logprobs is not None
+                        saved = logprobs.gather_requests(
+                            [(0, req_index, num_logprob_positions)], 1
+                        )
+                    self._pending_deliveries[req_id] = _PendingDelivery(
+                        delivery, client_outputs.pop(), saved
+                    )
+                    if not client_outputs:
+                        del outputs[request.client_index]
             else:
                 # Invariant: EngineCore returns no partial prefill outputs.
                 assert not prompt_logprobs_tensors
@@ -3294,10 +3336,13 @@ class Scheduler(SchedulerInterface):
                 )
 
         # Drain scheduler-side KV completions when TP=1 returns None on 0-token steps.
+        delivered_rows = None
         if self.connector is not None:
             self._update_from_kv_xfer_finished(
                 kv_connector_output or KVConnectorOutput()
             )
+            if self._pending_deliveries:
+                delivered_rows = self._poll_kv_deliveries(outputs)
 
         # EC Connector: update state from worker-side EC connector output.
         if self.ec_connector is not None and ec_connector_output:
@@ -3377,6 +3422,12 @@ class Scheduler(SchedulerInterface):
             client_eco.packed_logprobs = logprobs.gather_requests(
                 rows, len(client_eco.outputs)
             )
+        if delivered_rows:
+            for client_index, delivered in delivered_rows.items():
+                client_eco = engine_core_outputs[client_index]
+                client_eco.packed_logprobs = LogprobsLists.append_requests(
+                    client_eco.packed_logprobs, delivered, len(client_eco.outputs)
+                )
 
         finished_req_ids = self.finished_req_ids_dict
         if finished_req_ids:
@@ -3410,6 +3461,56 @@ class Scheduler(SchedulerInterface):
             eco.scheduler_stats = stats
 
         return engine_core_outputs
+
+    def _finish_completed_request(
+        self, request: Request, prefill_stats: PrefillStats | None
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        kv_params, ec_params = self._free_request(request)
+        # Report P-side cache hits instead of D's transfer hit rate.
+        if (
+            prefill_stats is not None
+            and kv_params
+            and kv_params.get("do_remote_prefill")
+        ):
+            kv_params["remote_prefill_cached_tokens"] = prefill_stats.num_cached_tokens
+        return kv_params, ec_params
+
+    def _poll_kv_deliveries(
+        self, outputs: dict[int, list[EngineCoreOutput]]
+    ) -> dict[int, list[tuple[int, LogprobsLists]]]:
+        rows: dict[int, list[tuple[int, LogprobsLists]]] = defaultdict(list)
+        for req_id, pending in list(self._pending_deliveries.items()):
+            ready = pending.delivery.check()
+            if ready is None:
+                continue
+            del self._pending_deliveries[req_id]
+            request = self.requests[req_id]
+            client = request.client_index
+            output = pending.output
+            if ready:
+                output.kv_transfer_params, output.ec_transfer_params = (
+                    self._finish_completed_request(request, output.prefill_stats)
+                )
+                output.aux_objects = request.aux_objects
+                if pending.logprobs is not None:
+                    rows[client].append((len(outputs[client]), pending.logprobs))
+            else:
+                request.status = RequestStatus.FINISHED_ERROR
+                self._free_request(request)
+                output = EngineCoreOutput(
+                    request_id=req_id,
+                    new_token_ids=[],
+                    finish_reason=request.get_finished_reason(),
+                    trace_headers=request.trace_headers,
+                    events=output.events,
+                    error=RequestError(
+                        code="kv_delivery_failed",
+                        message="KV delivery failed or timed out",
+                        retryable=True,
+                    ),
+                )
+            outputs[client].append(output)
+        return rows
 
     def _publish_ec_events(self, ec_events: list[ECCacheEvent]) -> None:
         """Publish EC events together with the ones queued by the EC connector."""
@@ -3721,7 +3822,7 @@ class Scheduler(SchedulerInterface):
 
     def get_request_counts(self) -> tuple[int, int]:
         """Returns (num_running_reqs, num_waiting_reqs)."""
-        return len(self.running), (
+        return len(self.running) + len(self._pending_deliveries), (
             len(self.waiting)
             + len(self.kv_holding_waiting)
             + len(self.async_kv_waiting)
@@ -3824,6 +3925,11 @@ class Scheduler(SchedulerInterface):
         # First pass: collect requests to remove from queues
         for req_id in request_ids:
             request = self.requests.get(req_id)
+            if self._pending_deliveries and self._pending_deliveries.pop(req_id, None):
+                # Sampling stopped, but no terminal response has been sent yet.
+                assert request is not None
+                valid_requests.append(request)
+                continue
             if request is None or request.is_finished():
                 # Invalid request ID.
                 continue
@@ -4611,6 +4717,9 @@ class Scheduler(SchedulerInterface):
                 self._free_blocks(self.requests[req_id])
         for req_id in kv_connector_output.finished_sending or ():
             logger.debug("Finished sending KV transfer for request %s", req_id)
+            if req_id in self._pending_deliveries:
+                # A send completion cannot authorize a handoff or retire its blocks.
+                continue
             assert req_id in self.requests
             self._free_blocks(self.requests[req_id])
 
